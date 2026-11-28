@@ -103,10 +103,12 @@ postgres_url = URL.create(
     password=os.getenv("POSTGRES_PASSWORD"),
     host="host.docker.internal",
     port=5432,
-    database=os.getenv("POSTGRES_DATABASE")
+    database=os.getenv("DATABASE")
 )
 
+
 postgres_engine = create_engine(postgres_url, pool_pre_ping=True)
+
 
 def load_order_postgres(batch_df, batch_id):
     (
@@ -115,11 +117,9 @@ def load_order_postgres(batch_df, batch_id):
     .format("jdbc")
     .options(**jdbc_options)
     .option("dbtable", "staging.orders")
-    .option("truncate", "true")
-    .mode("overwrite")
+    .option("append")
     .save()
     )
-    call_order_procedure()
 
 def load_payment_postgres(batch_df, batch_id):
     (
@@ -128,25 +128,9 @@ def load_payment_postgres(batch_df, batch_id):
     .format("jdbc")
     .options(**jdbc_options)
     .option("dbtable", "staging.payments")
-    .option("truncate", "true")
-    .mode("overwrite")
+    .option("append")
     .save()
     )
-    call_payment_procedure()
-
-def call_order_procedure():
-
-    with postgres_engine.begin() as conn:
-        conn.execute(
-            text("CALL analytics.load_orders()")
-        )
-
-def call_payment_procedure():
-
-    with postgres_engine.begin() as conn:
-        conn.execute(
-            text("CALL analytics.load_payments()")
-        )
 
 # 3. Stream
 order_events = (
@@ -169,7 +153,7 @@ payment_events = (
     .load()
 )
 
-# 4. Parse df
+#5. Parse df
 parsed_order = (
     order_events
     .select(
@@ -198,93 +182,117 @@ parsed_payment = (
 )
 dedup_payment=parsed_payment.dropDuplicates(["event_id"])
 
-# 5. Select columns
-raw_order_df = dedup_order.select(
-    col("payload.order_id").alias("order_id"),
-    col("payload.user_id").alias("user_id"),
-    col("event_id"),
-    F.explode_outer("payload.items").alias("item"),
-    col("payload.total_amount").alias("total_amount"),
-    col("payload.currency").alias("currency"),
-    col("event_type"),
-    col("event_time")
-)
+#4. Transform
 
-explode_item=raw_order_df.select(
-    col("order_id"),
-    col("user_id"),
-    col("event_id"),
-    col("event_time"),
-    col("event_type"),
-    col("total_amount"),
-    col("currency"),
-    col("item.product_id").alias("product_id"),
-    col("item.quantity").alias("quantity"),
-    col("item.unit_price").alias("unit_price"),
-    
-)
+def process_order_batch(batch_df, batch_id):
+    batch_df.persist()
 
-raw_payment_df = dedup_payment.select(
-    col("payload.payment_id").alias("payment_id"),
-    col("payload.order_id").alias("order_id"),
-    col("event_id"),
-    col("event_time"),
-    col("event_type"),
-    col("payload.payment_method").alias("payment_method"),
-    col("payload.amount").alias("amount"),
-    col("payload.currency").alias("currency"),
-    col("payload.status").alias("status"),
-    col("payload.failure_reason").alias("failure_reason"),
-    col("payload.refund_reason").alias("refund_reason")
-)
+    try:
+        # 1. Load raw data
+        load_raw_order_minio(batch_df, batch_id)
 
-# 6. Filter
+        # 2. Flatten data
+        raw_order_df = batch_df.select(
+            col("payload.order_id").alias("order_id"),
+            col("payload.user_id").alias("user_id"),
+            col("event_id"),
+            F.explode_outer("payload.items").alias("item"),
+            col("payload.total_amount").alias("total_amount"),
+            col("payload.currency").alias("currency"),
+            col("event_type"),
+            col("event_time")
+        )
 
-order_df=explode_item.filter(
-    col("order_id").isNotNull() &
-    ( (col("quantity") > 0) | col("quantity").isNull() ) &
-    ( (col("unit_price") > 0) | col("unit_price").isNull() ) &
-    ( (col("total_amount") > 0) | col("total_amount").isNull() )
-)
+        explode_item = raw_order_df.select(
+            col("order_id"),
+            col("user_id"),
+            col("event_id"),
+            col("event_time"),
+            col("event_type"),
+            col("total_amount"),
+            col("currency"),
+            col("item.product_id").alias("product_id"),
+            col("item.quantity").alias("quantity"),
+            col("item.unit_price").alias("unit_price")
+        )
 
-payment_df=raw_payment_df.filter(
-    col("payment_id").isNotNull() &
-    col("order_id").isNotNull() &
-    col("amount").isNotNull() &
-    (col("amount") > 0)
-)
+        # 3. Filter data
+        order_df = explode_item.filter(
+            col("order_id").isNotNull() &
+            ((col("quantity") > 0) | col("quantity").isNull()) &
+            ((col("unit_price") > 0) | col("unit_price").isNull()) &
+            ((col("total_amount") > 0) | col("total_amount").isNull())
+        )
 
-# 7. Streamming
+        # 4. Add batch_id
+        order_df = order_df.withColumn(
+            "batch_id", F.lit(batch_id)
+        )
 
-## orders
-raw_order_query=(
-    explode_item.writeStream
+        # 5. Load cleaned data
+        load_cleaned_order_minio(order_df, batch_id)
+
+        # 6. Load staging
+        load_order_postgres(order_df, batch_id)
+
+        # 7. Call stored procedures
+
+
+    finally:
+        batch_df.unpersist()
+
+def process_payment_batch(batch_df, batch_id):
+    batch_df.persist()
+
+    try:
+        # 1. Load raw data
+        load_raw_payment_minio(batch_df, batch_id)
+
+        # 2. Select columns
+        raw_payment_df = batch_df.select(
+            col("payload.payment_id").alias("payment_id"),
+            col("payload.order_id").alias("order_id"),
+            col("event_id"),
+            col("event_time"),
+            col("event_type"),
+            col("payload.payment_method").alias("payment_method"),
+            col("payload.amount").alias("amount"),
+            col("payload.currency").alias("currency"),
+            col("payload.status").alias("status"),
+            col("payload.failure_reason").alias("failure_reason"),
+            col("payload.refund_reason").alias("refund_reason")
+        )
+
+        # 3. Filter data
+        payment_df = raw_payment_df.filter(
+            col("payment_id").isNotNull() &
+            col("order_id").isNotNull() &
+            col("amount").isNotNull() &
+            (col("amount") > 0)
+        )
+
+        # 4. Add batch_id
+        payment_df = payment_df.withColumn(
+            "batch_id", F.lit(batch_id)
+        )
+
+        # 5. Load cleaned data
+        load_cleaned_payment_minio(payment_df, batch_id)
+
+        # 6. Load staging
+        load_payment_postgres(payment_df, batch_id)
+
+        # 7. Call stored procedures
+
+
+    finally:
+        batch_df.unpersist()
+#5. Streamming
+
+order_query = (
+    dedup_order.writeStream
     .outputMode("append")
-    .foreachBatch(load_raw_order_minio)
-    .option(
-        "checkpointLocation",
-        "/opt/spark/data/checkpoints/raw_order_parsed"
-    )
-    .trigger(processingTime="5 seconds")
-    .start()
-)
-
-cleaned_order_query=(
-    order_df.writeStream
-    .outputMode("append")
-    .foreachBatch(load_cleaned_order_minio)
-    .option(
-        "checkpointLocation",
-        "/opt/spark/data/checkpoints/cleaned_order_parsed"
-    )
-    .trigger(processingTime="5 seconds")
-    .start()
-)
-
-order_query=(
-    order_df.writeStream
-    .outputMode("append")
-    .foreachBatch(load_order_postgres)
+    .foreachBatch(process_order_batch)
     .option(
         "checkpointLocation",
         "/opt/spark/data/checkpoints/order_parsed"
@@ -293,36 +301,10 @@ order_query=(
     .start()
 )
 
-## payments
-
-raw_payment_query=(
-    raw_payment_df.writeStream
+payment_query = (
+    dedup_payment.writeStream
     .outputMode("append")
-    .foreachBatch(load_raw_payment_minio)
-    .option(
-        "checkpointLocation",
-        "/opt/spark/data/checkpoints/raw_payment_parsed"
-    )
-    .trigger(processingTime="5 seconds")
-    .start()
-)
-
-cleaned_payment_query=(
-    payment_df.writeStream
-    .outputMode("append")
-    .foreachBatch(load_cleaned_payment_minio)
-    .option(
-        "checkpointLocation",
-        "/opt/spark/data/checkpoints/cleaned_payment_parsed"
-    )
-    .trigger(processingTime="5 seconds")
-    .start()
-)
-
-payment_query=(
-    payment_df.writeStream
-    .outputMode("append")
-    .foreachBatch(load_payment_postgres)
+    .foreachBatch(process_payment_batch)
     .option(
         "checkpointLocation",
         "/opt/spark/data/checkpoints/payment_parsed"
@@ -331,6 +313,9 @@ payment_query=(
     .start()
 )
 
-## Await
-
 spark.streams.awaitAnyTermination()
+
+
+
+
+    
