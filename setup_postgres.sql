@@ -80,6 +80,18 @@ CREATE TABLE IF NOT EXISTS analytics.fact_order_items (
         REFERENCES analytics.dim_orders(order_id)
 );
 
+CREATE TABLE analytics.fact_order_events (
+    event_id       VARCHAR(100) PRIMARY KEY,
+    order_id       VARCHAR(100) NOT NULL,
+    event_type     VARCHAR(50) NOT NULL,
+    event_time     TIMESTAMP NOT NULL,
+    batch_id       BIGINT NOT NULL,
+
+    CONSTRAINT fk_order_events_order
+        FOREIGN KEY (order_id)
+        REFERENCES analytics.dim_orders(order_id)
+);
+
 CREATE TABLE IF NOT EXISTS analytics.fact_payments (
     payment_fact_key BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     payment_id       VARCHAR(100) NOT NULL,
@@ -136,6 +148,7 @@ BEGIN
                 WHERE pb.stream_name = 'order'
                   AND pb.batch_id = s.batch_id
             )
+            AND s.event_type = 'order_created'
         ORDER BY
             s.order_id,
             s.event_time DESC,
@@ -193,6 +206,7 @@ BEGIN
                 WHERE pb.stream_name = 'order'
                   AND pb.batch_id = s.batch_id
             )
+            AND s.event_type = 'order_created'
         ORDER BY
             s.order_id,
             s.event_time DESC,
@@ -264,6 +278,7 @@ BEGIN
                 WHERE pb.stream_name = 'payment'
                   AND pb.batch_id = s.batch_id
             )
+            AND s.event_type = 'payment_initiated'
         ORDER BY
             s.payment_id,
             s.event_time DESC,
@@ -321,6 +336,7 @@ BEGIN
                 WHERE pb.stream_name = 'payment'
                   AND pb.batch_id = s.batch_id
             )
+            AND s.event_type = 'payment_initiated'
         ORDER BY
             s.payment_id,
             s.event_time DESC,
@@ -486,6 +502,115 @@ BEGIN
 
             RAISE LOG
                 '[analytics.load_fact_order_items()][STEP 2: MARK ORDER BATCHES AS PROCESSED] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE analytics.load_fact_order_events()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_sqlstate TEXT;
+    v_message  TEXT;
+BEGIN
+
+    -- STEP 1: INSERT order events
+    BEGIN
+
+        WITH distinct_events AS (
+            SELECT DISTINCT ON (s.event_id)
+                s.event_id,
+                s.order_id,
+                s.event_type,
+                s.event_time,
+                s.batch_id
+            FROM staging.orders AS s
+            WHERE
+                s.event_id IS NOT NULL
+                AND s.order_id IS NOT NULL
+                AND s.event_type IS NOT NULL
+                AND s.event_time IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM staging.processed_batches AS pb
+                    WHERE pb.stream_name = 'order_event'
+                      AND pb.batch_id = s.batch_id
+                )
+            ORDER BY
+                s.event_id,
+                s.event_time DESC,
+                s.batch_id DESC
+        )
+
+        INSERT INTO analytics.fact_order_events (
+            event_id,
+            order_id,
+            event_type,
+            event_time,
+            batch_id
+        )
+        SELECT
+            s.event_id,
+            s.order_id,
+            s.event_type,
+            s.event_time,
+            s.batch_id
+        FROM distinct_events AS s
+        ON CONFLICT (event_id) DO NOTHING;
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_fact_order_events()][STEP 1] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
+
+    -- STEP 2: MARK COMPLETED BATCHES
+    BEGIN
+
+        INSERT INTO staging.processed_batches (
+            stream_name,
+            batch_id
+        )
+        SELECT DISTINCT
+            'order_event',
+            s.batch_id
+        FROM staging.orders AS s
+        WHERE
+            s.batch_id IS NOT NULL
+            AND s.event_id IS NOT NULL
+            AND s.order_id IS NOT NULL
+            AND s.event_type IS NOT NULL
+            AND s.event_time IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM staging.processed_batches AS pb
+                WHERE pb.stream_name = 'order_event'
+                  AND pb.batch_id = s.batch_id
+            )
+        ON CONFLICT DO NOTHING;
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_fact_order_events()][STEP 2: MARK BATCH] SQLSTATE: %, MESSAGE: %',
                 v_sqlstate,
                 v_message;
 
