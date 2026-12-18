@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS staging.orders (
     currency        VARCHAR(10),
     product_id      VARCHAR(100),
     quantity        INTEGER,
-    unit_price      NUMERIC(18, 2)
+    unit_price      NUMERIC(18, 2),
+    batch_id        INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS staging.payments (
@@ -33,7 +34,14 @@ CREATE TABLE IF NOT EXISTS staging.payments (
     currency        VARCHAR(10),
     status          VARCHAR(30),
     failure_reason  TEXT,
-    refund_reason   TEXT
+    refund_reason   TEXT,
+    batch_id        INTEGER
+);
+
+CREATE TABLE staging.processed_batches (
+    stream_name VARCHAR(50) NOT NULL,
+    batch_id BIGINT NOT NULL,
+    PRIMARY KEY (stream_name, batch_id)
 );
 
 ## create table for analytics
@@ -66,6 +74,7 @@ CREATE TABLE IF NOT EXISTS analytics.fact_order_items (
     unit_price      NUMERIC(18, 2),
     total_amount    NUMERIC(18, 2),
     currency        VARCHAR(10),
+    batch_id        INTEGER,
 
     FOREIGN KEY (order_id)
         REFERENCES analytics.dim_orders(order_id)
@@ -83,6 +92,7 @@ CREATE TABLE IF NOT EXISTS analytics.fact_payments (
     status           VARCHAR(50),
     failure_reason   TEXT,
     refund_reason    TEXT,
+    batch_id         INTEGER,
 
     FOREIGN KEY (payment_id)
         REFERENCES analytics.dim_payments(payment_id),
@@ -103,22 +113,33 @@ UNIQUE (payment_id, event_id);
 CREATE OR REPLACE PROCEDURE analytics.load_orders()
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_sqlstate TEXT;
+    v_message  TEXT;
 BEGIN
 
     -- STEP 1: UPDATE existing orders
+    BEGIN
     WITH latest_orders AS (
-        SELECT DISTINCT ON (order_id)
-            order_id,
-            user_id,
-            currency,
-            total_amount,
-            event_time
-        FROM staging.orders
-        WHERE event_time IS NOT NULL
+        SELECT DISTINCT ON (s.order_id)
+            s.order_id,
+            s.user_id,
+            s.currency,
+            s.total_amount,
+            s.event_time
+        FROM staging.orders AS s
+        WHERE
+            s.event_time IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM staging.processed_batches AS pb
+                WHERE pb.stream_name = 'order'
+                  AND pb.batch_id = s.batch_id
+            )
         ORDER BY
-            order_id,
-            event_time DESC,
-            event_id DESC
+            s.order_id,
+            s.event_time DESC,
+            s.event_id DESC
     )
 
     UPDATE analytics.dim_orders AS d
@@ -131,31 +152,51 @@ BEGIN
     WHERE
         d.order_id = s.order_id
 
-        -- Event must be newer than the last recorded change
         AND s.event_time > COALESCE(d.updated_at, d.created_at)
 
-        -- Only update when attributes actually change
         AND (
             d.user_id      IS DISTINCT FROM s.user_id
             OR d.currency     IS DISTINCT FROM s.currency
             OR d.total_amount IS DISTINCT FROM s.total_amount
         );
 
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_orders()][STEP 1: UPDATE existing orders] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
 
     -- STEP 2: INSERT new orders
+    BEGIN
     WITH latest_orders AS (
-        SELECT DISTINCT ON (order_id)
-            order_id,
-            user_id,
-            currency,
-            total_amount,
-            event_time
-        FROM staging.orders
-        WHERE event_time IS NOT NULL
+        SELECT DISTINCT ON (s.order_id)
+            s.order_id,
+            s.user_id,
+            s.currency,
+            s.total_amount,
+            s.event_time
+        FROM staging.orders AS s
+        WHERE
+            s.event_time IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM staging.processed_batches AS pb
+                WHERE pb.stream_name = 'order'
+                  AND pb.batch_id = s.batch_id
+            )
         ORDER BY
-            order_id,
-            event_time DESC,
-            event_id DESC
+            s.order_id,
+            s.event_time DESC,
+            s.event_id DESC
     )
 
     INSERT INTO analytics.dim_orders (
@@ -180,28 +221,53 @@ BEGIN
         WHERE d.order_id = s.order_id
     );
 
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_orders()][STEP 2: INSERT new orders] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
 END;
 $$;
 
 CREATE OR REPLACE PROCEDURE analytics.load_payments()
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_sqlstate TEXT;
+    v_message  TEXT;
 BEGIN
 
     -- STEP 1: UPDATE existing payments
+    BEGIN
     WITH latest_payments AS (
-        SELECT DISTINCT ON (payment_id)
-            payment_id,
-            order_id,
-            payment_method,
-            currency,
-            event_time
-        FROM staging.payments
-        WHERE event_time IS NOT NULL
+        SELECT DISTINCT ON (s.payment_id)
+            s.payment_id,
+            s.order_id,
+            s.payment_method,
+            s.currency,
+            s.event_time
+        FROM staging.payments AS s
+        WHERE
+            s.event_time IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM staging.processed_batches AS pb
+                WHERE pb.stream_name = 'payment'
+                  AND pb.batch_id = s.batch_id
+            )
         ORDER BY
-            payment_id,
-            event_time DESC,
-            event_id DESC
+            s.payment_id,
+            s.event_time DESC,
+            s.event_id DESC
     )
 
     UPDATE analytics.dim_payments AS d
@@ -217,26 +283,48 @@ BEGIN
         AND s.event_time > COALESCE(d.updated_at, d.created_at)
 
         AND (
-            d.order_id       IS DISTINCT FROM s.order_id
+            d.order_id         IS DISTINCT FROM s.order_id
             OR d.payment_method IS DISTINCT FROM s.payment_method
             OR d.currency       IS DISTINCT FROM s.currency
         );
 
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_payments()][STEP 1: UPDATE existing payments] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
 
     -- STEP 2: INSERT new payments
+    BEGIN
     WITH latest_payments AS (
-        SELECT DISTINCT ON (payment_id)
-            payment_id,
-            order_id,
-            payment_method,
-            currency,
-            event_time
-        FROM staging.payments
-        WHERE event_time IS NOT NULL
+        SELECT DISTINCT ON (s.payment_id)
+            s.payment_id,
+            s.order_id,
+            s.payment_method,
+            s.currency,
+            s.event_time
+        FROM staging.payments AS s
+        WHERE
+            s.event_time IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM staging.processed_batches AS pb
+                WHERE pb.stream_name = 'payment'
+                  AND pb.batch_id = s.batch_id
+            )
         ORDER BY
-            payment_id,
-            event_time DESC,
-            event_id DESC
+            s.payment_id,
+            s.event_time DESC,
+            s.event_id DESC
     )
 
     INSERT INTO analytics.dim_payments (
@@ -261,14 +349,33 @@ BEGIN
         WHERE d.payment_id = s.payment_id
     );
 
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_payments()][STEP 2: INSERT new payments] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
 END;
 $$;
 
 CREATE OR REPLACE PROCEDURE analytics.load_fact_order_items()
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_sqlstate TEXT;
+    v_message  TEXT;
 BEGIN
 
+    -- STEP 1: LOAD FACT ORDER ITEMS
+    BEGIN
     INSERT INTO analytics.fact_order_items (
         order_id,
         product_id,
@@ -278,7 +385,8 @@ BEGIN
         quantity,
         unit_price,
         total_amount,
-        currency
+        currency,
+        batch_id
     )
 
     SELECT DISTINCT ON (
@@ -294,7 +402,8 @@ BEGIN
         s.quantity,
         s.unit_price,
         s.quantity * s.unit_price AS total_amount,
-        s.currency
+        s.currency,
+        s.batch_id
 
     FROM staging.orders AS s
 
@@ -306,6 +415,13 @@ BEGIN
         AND s.product_id IS NOT NULL
         AND s.event_id IS NOT NULL
         AND s.event_time IS NOT NULL
+
+        AND NOT EXISTS (
+            SELECT 1
+            FROM staging.processed_batches AS pb
+            WHERE pb.stream_name = 'order'
+              AND pb.batch_id = s.batch_id
+        )
 
     ORDER BY
         s.order_id,
@@ -327,14 +443,68 @@ BEGIN
         analytics.fact_order_items.event_time IS NULL
         OR EXCLUDED.event_time >= analytics.fact_order_items.event_time;
 
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_fact_order_items()][STEP 1: LOAD FACT ORDER ITEMS] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
+
+    -- STEP 2: MARK ORDER BATCHES AS PROCESSED
+    BEGIN
+    INSERT INTO staging.processed_batches (
+        stream_name,
+        batch_id
+    )
+    SELECT DISTINCT
+        'order',
+        f.batch_id
+    FROM analytics.fact_order_items AS f
+    WHERE
+        f.batch_id IS NOT NULL
+        AND NOT EXISTS (
+            SELECT 1
+            FROM staging.processed_batches AS pb
+            WHERE pb.stream_name = 'order'
+            AND pb.batch_id = f.batch_id
+        )
+    ON CONFLICT DO NOTHING;
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_fact_order_items()][STEP 2: MARK ORDER BATCHES AS PROCESSED] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
 END;
 $$;
 
 CREATE OR REPLACE PROCEDURE analytics.load_fact_payments()
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    v_sqlstate TEXT;
+    v_message  TEXT;
 BEGIN
 
+    -- STEP 1: LOAD FACT PAYMENTS
+    BEGIN
     INSERT INTO analytics.fact_payments (
         payment_id,
         order_id,
@@ -345,7 +515,8 @@ BEGIN
         currency,
         status,
         failure_reason,
-        refund_reason
+        refund_reason,
+        batch_id
     )
 
     SELECT DISTINCT ON (
@@ -361,7 +532,8 @@ BEGIN
         s.currency,
         s.status,
         s.failure_reason,
-        s.refund_reason
+        s.refund_reason,
+        s.batch_id
 
     FROM staging.payments AS s
 
@@ -377,6 +549,13 @@ BEGIN
         AND s.order_id IS NOT NULL
         AND s.event_id IS NOT NULL
         AND s.event_time IS NOT NULL
+
+        AND NOT EXISTS (
+            SELECT 1
+            FROM staging.processed_batches AS pb
+            WHERE pb.stream_name = 'payment'
+              AND pb.batch_id = s.batch_id
+        )
 
     ORDER BY
         s.payment_id,
@@ -399,5 +578,149 @@ BEGIN
         analytics.fact_payments.event_time IS NULL
         OR EXCLUDED.event_time >= analytics.fact_payments.event_time;
 
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_fact_payments()][STEP 1: LOAD FACT PAYMENTS] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
+
+    -- STEP 2: MARK PAYMENT BATCHES AS PROCESSED
+    BEGIN
+    INSERT INTO staging.processed_batches (
+        stream_name,
+        batch_id
+    )
+    SELECT DISTINCT
+        'payment',
+        f.batch_id
+    FROM analytics.fact_payments AS f
+    WHERE
+        f.batch_id IS NOT NULL
+
+        AND NOT EXISTS (
+            SELECT 1
+            FROM staging.processed_batches AS pb
+            WHERE pb.stream_name = 'payment'
+            AND pb.batch_id = f.batch_id
+        )
+
+        AND NOT EXISTS (
+            SELECT 1
+            FROM staging.payments AS pending
+            WHERE
+                pending.batch_id = f.batch_id
+                AND pending.payment_id IS NOT NULL
+                AND pending.order_id IS NOT NULL
+                AND pending.event_id IS NOT NULL
+                AND pending.event_time IS NOT NULL
+
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM analytics.dim_payments AS dp
+                    INNER JOIN analytics.dim_orders AS dor
+                        ON dp.order_id = dor.order_id
+                    WHERE
+                        dp.payment_id = pending.payment_id
+                        AND dp.order_id = pending.order_id
+                )
+        )
+    ON CONFLICT DO NOTHING;
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[analytics.load_fact_payments()][STEP 2: MARK PAYMENT BATCHES AS PROCESSED] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
 END;
 $$;
+
+CREATE OR REPLACE PROCEDURE staging.cleanup_processed_batches()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_sqlstate TEXT;
+    v_message  TEXT;
+BEGIN
+
+    -- CLEANUP PROCESSED ORDER BATCHES
+    BEGIN
+    DELETE FROM staging.orders AS s
+    WHERE EXISTS (
+        SELECT 1
+        FROM staging.processed_batches AS pb
+        WHERE pb.stream_name = 'order'
+          AND pb.batch_id = s.batch_id
+    );
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[staging.cleanup_processed_batches()][STEP 1: CLEANUP PROCESSED ORDER BATCHES] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
+
+    -- CLEANUP PROCESSED PAYMENT BATCHES
+    BEGIN
+    DELETE FROM staging.payments AS s
+    WHERE EXISTS (
+        SELECT 1
+        FROM staging.processed_batches AS pb
+        WHERE pb.stream_name = 'payment'
+          AND pb.batch_id = s.batch_id
+    );
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS
+                v_sqlstate = RETURNED_SQLSTATE,
+                v_message  = MESSAGE_TEXT;
+
+            RAISE LOG
+                '[staging.cleanup_processed_batches()][STEP 2: CLEANUP PROCESSED PAYMENT BATCHES] SQLSTATE: %, MESSAGE: %',
+                v_sqlstate,
+                v_message;
+
+            RAISE;
+    END;
+
+END;
+$$;
+
+# create index
+CREATE INDEX IF NOT EXISTS idx_staging_orders_batch_id
+ON staging.orders(batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_staging_payments_batch_id
+ON staging.payments(batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_staging_orders_order_event
+ON staging.orders(order_id, event_time DESC, event_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_staging_payments_payment_event
+ON staging.payments(payment_id, event_time DESC, event_id DESC);
