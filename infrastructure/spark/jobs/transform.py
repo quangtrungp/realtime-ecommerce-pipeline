@@ -6,10 +6,12 @@ from pyspark.sql import functions as F
 import os
 from sqlalchemy import create_engine, text, URL
 import psycopg2
+
 # 1. Initialize Spark
 spark = (
     SparkSession.builder
     .appName("Transform_Data")
+    .config("spark.sql.shuffle.partitions", "8")
     .getOrCreate()
 )
 
@@ -68,21 +70,25 @@ hadoop_conf.set(
 def load_raw_order_minio(batch_df, batch_id):
     output_path = f"s3a://{minio_bucket}/order/raw/batch_id={batch_id}"
     batch_df.write.mode("overwrite").parquet(output_path)
+    print(f"Successfully wrote raw order batch {batch_id} to MinIO")
 
 
 def load_raw_payment_minio(batch_df, batch_id):
     output_path = f"s3a://{minio_bucket}/payment/raw/batch_id={batch_id}"
     batch_df.write.mode("overwrite").parquet(output_path)
+    print(f"Successfully wrote raw payment batch {batch_id} to MinIO")
 
 
 def load_cleaned_order_minio(batch_df, batch_id):
     output_path = f"s3a://{minio_bucket}/order/cleaned/batch_id={batch_id}"
     batch_df.write.mode("overwrite").parquet(output_path)
+    print(f"Successfully wrote cleaned order batch {batch_id} to MinIO")
 
 
 def load_cleaned_payment_minio(batch_df, batch_id):
     output_path = f"s3a://{minio_bucket}/payment/cleaned/batch_id={batch_id}"
     batch_df.write.mode("overwrite").parquet(output_path)
+    print(f"Successfully wrote cleaned payment batch {batch_id} to MinIO")
 
 ## PostgreSQL
 
@@ -117,9 +123,10 @@ def load_order_postgres(batch_df, batch_id):
     .format("jdbc")
     .options(**jdbc_options)
     .option("dbtable", "staging.orders")
-    .option("append")
+    .mode("append")
     .save()
     )
+    print(f"Successfully load staging order batch {batch_id} to Postgres")
 
 def load_payment_postgres(batch_df, batch_id):
     (
@@ -128,9 +135,10 @@ def load_payment_postgres(batch_df, batch_id):
     .format("jdbc")
     .options(**jdbc_options)
     .option("dbtable", "staging.payments")
-    .option("append")
+    .mode("append")
     .save()
     )
+    print(f"Successfully load staging payment batch {batch_id} to Postgres")
 
 # 3. Stream
 order_events = (
@@ -184,9 +192,9 @@ dedup_payment=parsed_payment.dropDuplicates(["event_id"])
 
 #4. Transform
 
+
 def process_order_batch(batch_df, batch_id):
     batch_df.persist()
-
     try:
         # 1. Load raw data
         load_raw_order_minio(batch_df, batch_id)
@@ -237,9 +245,9 @@ def process_order_batch(batch_df, batch_id):
 
         # 7. Call stored procedures
 
-
     finally:
         batch_df.unpersist()
+
 
 def process_payment_batch(batch_df, batch_id):
     batch_df.persist()
@@ -284,9 +292,9 @@ def process_payment_batch(batch_df, batch_id):
 
         # 7. Call stored procedures
 
-
     finally:
         batch_df.unpersist()
+
 #5. Streamming
 
 order_query = (
