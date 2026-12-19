@@ -20,7 +20,7 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
 
     volumes:
-      - data:/var/lib/kafka/data
+      - ./kafka_data:/tmp/kafka-logs
 
     networks:
       - data_network
@@ -37,9 +37,6 @@ services:
       - kafka
     networks:
       - data_network
-
-volumes:
-  data:
 
 networks:
   data_network:
