@@ -530,6 +530,8 @@ BEGIN
                 s.event_time,
                 s.batch_id
             FROM staging.orders AS s
+            INNER JOIN analytics.dim_orders AS d
+                ON s.order_id = d.order_id
             WHERE
                 s.event_id IS NOT NULL
                 AND s.order_id IS NOT NULL
@@ -539,7 +541,7 @@ BEGIN
                     SELECT 1
                     FROM staging.processed_batches AS pb
                     WHERE pb.stream_name = 'order_event'
-                      AND pb.batch_id = s.batch_id
+                    AND pb.batch_id = s.batch_id
                 )
             ORDER BY
                 s.event_id,
